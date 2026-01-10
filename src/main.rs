@@ -14,11 +14,14 @@ use crate::db::Database;
 
 #[derive(Parser)]
 #[command(name = "pass-scope")]
-#[command(about = "Get secrets from pass with auto-cleanup of .ps.env files")]
+#[command(about = "Get secrets from pass with auto-cleanup of .ps.<env>.env files")]
 #[command(version)]
 #[command(after_help = r#"EXAMPLES:
-    # Get a single secret (saves to .ps.env)
+    # Get a single secret (saves to .ps.local.env)
     pass-scope get api/tokens/GROQ_API_KEY
+
+    # Get secrets for production (saves to .ps.prod.env)
+    pass-scope get api/tokens/GROQ_API_KEY --env prod
 
     # Get multiple secrets with wildcard
     pass-scope get "api/tokens/*"
@@ -27,12 +30,18 @@ use crate::db::Database;
     pass-scope get "api/tokens/*" --json
 
     # Also write to files in a directory
-    pass-scope get "api/tokens/*" -o /tmp/secrets/
+    pass-scope get "api/*" -o /tmp/secrets/
 
-    # List tracked .ps.env files
+    # Copy .ps.local.env to another location
+    pass-scope copy-to /tmp/myproject/
+
+    # Copy .ps.prod.env to another location
+    pass-scope copy-to /tmp/deploy/ --env prod
+
+    # List tracked files
     pass-scope list
 
-    # Clean up expired .ps.env files
+    # Clean up expired files
     pass-scope cleanup
 "#)]
 struct Cli {
@@ -42,16 +51,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Get a secret from pass and save to .ps.env
+    /// Get a secret from pass and save to .ps.<env>.env
     #[command(after_help = r#"EXAMPLES:
-    pass-scope get api/tokens/GROQ_API_KEY      # Single secret
+    pass-scope get api/tokens/GROQ_API_KEY      # Saves to .ps.local.env
     pass-scope get "api/tokens/*"               # Multiple secrets (wildcard)
     pass-scope get "api/tokens/*" --json        # Output as JSON
     pass-scope get "api/*" -o /tmp/secrets/     # Also write to directory
+    pass-scope get api/key --env prod           # Save to .ps.prod.env
 "#)]
     Get {
         /// Secret key or glob pattern (e.g., api/key, "api/tokens/*")
         key: String,
+
+        /// Environment name (creates .ps.<env>.env, default: local)
+        #[arg(long, default_value = "local")]
+        env: String,
 
         /// Also output to file (single key) or directory (wildcard)
         #[arg(short, long)]
@@ -61,7 +75,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
-        /// Time-to-live for .ps.env cleanup (e.g., 1h, 30m, 8h, 1d)
+        /// Time-to-live for cleanup (e.g., 1h, 30m, 8h, 1d)
         #[arg(long, default_value = "8h")]
         ttl: String,
 
@@ -80,11 +94,15 @@ enum Commands {
     /// List tracked .ps.env files pending cleanup
     List,
 
-    /// Copy current .ps.env to another location and track it
+    /// Copy current .ps.<env>.env to another location and track it
     #[command(name = "copy-to")]
     CopyTo {
-        /// Destination path for the .ps.env file
+        /// Destination path for the .ps.<env>.env file
         dest: PathBuf,
+
+        /// Environment name (copies .ps.<env>.env, default: local)
+        #[arg(long, default_value = "local")]
+        env: String,
 
         /// Time-to-live for the copied file (e.g., 1h, 30m, 8h, 1d)
         #[arg(long, default_value = "8h")]
@@ -116,14 +134,15 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Get {
             key,
+            env,
             output,
             json,
             ttl,
             verbose,
-        } => cmd_get(&db, &key, output, json, &ttl, verbose).await,
+        } => cmd_get(&db, &key, &env, output, json, &ttl, verbose).await,
         Commands::Cleanup { force } => cmd_cleanup(&db, force).await,
         Commands::List => cmd_list(&db).await,
-        Commands::CopyTo { dest, ttl } => cmd_copy_to(&db, dest, &ttl).await,
+        Commands::CopyTo { dest, env, ttl } => cmd_copy_to(&db, dest, &env, &ttl).await,
         Commands::Schedule { action } => cmd_schedule(action),
     }
 }
@@ -232,6 +251,7 @@ fn validate_secret_key(key: &str) -> Result<()> {
 async fn cmd_get(
     db: &Database,
     key: &str,
+    env_name: &str,
     output: Option<PathBuf>,
     json: bool,
     ttl: &str,
@@ -246,10 +266,11 @@ async fn cmd_get(
     // Check if this is a wildcard pattern
     let is_pattern = key.contains('*') || key.contains('?');
 
-    // Determine env file path (current directory)
+    // Determine env file path (current directory), format: .ps.<env>.env
+    let env_filename = format!(".ps.{}.env", env_name);
     let env_file_path = std::env::current_dir()
         .context("Failed to get current directory")?
-        .join(".ps.env");
+        .join(&env_filename);
     let env_file_path_str = env_file_path.to_string_lossy().to_string();
 
     // Collect secrets (BTreeMap for deterministic ordering)
@@ -370,14 +391,15 @@ fn write_secret_file(path: &PathBuf, content: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_copy_to(db: &Database, dest: PathBuf, ttl: &str) -> Result<()> {
-    // Get source .ps.env from current directory
+async fn cmd_copy_to(db: &Database, dest: PathBuf, env_name: &str, ttl: &str) -> Result<()> {
+    // Get source .ps.<env>.env from current directory
+    let env_filename = format!(".ps.{}.env", env_name);
     let source_path = std::env::current_dir()
         .context("Failed to get current directory")?
-        .join(".ps.env");
+        .join(&env_filename);
 
     if !source_path.exists() {
-        bail!("No .ps.env file in current directory");
+        bail!("No {} file in current directory", env_filename);
     }
 
     // Read source content
